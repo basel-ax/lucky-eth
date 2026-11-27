@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"math/big"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -15,16 +16,19 @@ import (
 	"github.com/basel-ax/lucky-eth/entity"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/rpc"
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	"github.com/joho/godotenv"
 	hdwallet "github.com/miguelmota/go-ethereum-hdwallet"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 type Blockchain struct {
 	Name   string
 	RpcURL string
+	client *ethclient.Client
 }
 
 var blockchains []Blockchain
@@ -46,17 +50,18 @@ func (l *Logger) Printf(format string, v ...interface{}) {
 	}
 }
 
+// Errorf always prints, even in prod; only chatter is silenced.
+func (l *Logger) Errorf(format string, v ...interface{}) {
+	l.logger.Printf(format, v...)
+}
+
 func (l *Logger) Fatal(v ...interface{}) {
-	if !l.silent {
-		l.logger.Fatal(v...)
-	}
+	l.logger.Print(v...)
 	os.Exit(1)
 }
 
 func (l *Logger) Fatalf(format string, v ...interface{}) {
-	if !l.silent {
-		l.logger.Fatalf(format, v...)
-	}
+	l.logger.Printf(format, v...)
 	os.Exit(1)
 }
 
@@ -78,6 +83,22 @@ type RowCountStats struct {
 
 const lockFilePath = "./tmp/wallet-balance-checker.lock"
 
+const defaultLimit = 500
+
+// updateStagingTable is a per-transaction temp table; bulk insert + one bulk update per run.
+const updateStagingTable = "wallet_updates"
+
+const updateChunkSize = 1000
+
+// walletUpdateRow is one staged row for the bulk update. Only columns this app changes are written.
+type walletUpdateRow struct {
+	ID               uint      `gorm:"column:id"`
+	Address          string    `gorm:"column:address"`
+	Balance          string    `gorm:"column:balance"`
+	BalanceUpdatedAt time.Time `gorm:"column:balance_updated_at"`
+	IsNotified       bool      `gorm:"column:is_notified"`
+}
+
 func ensureTmpDir() error {
 	if err := os.MkdirAll("./tmp", 0755); err != nil {
 		return fmt.Errorf("failed to create tmp directory: %w", err)
@@ -85,54 +106,20 @@ func ensureTmpDir() error {
 	return nil
 }
 
-func isProcessAlive(pid int) bool {
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	// On Unix, FindProcess always succeeds; on Windows, it may return an error
-	// Use Signal 0 to check if process actually exists
-	err = process.Signal(syscall.Signal(0))
-	return err == nil
-}
-
+// acquireLock uses an advisory file lock held by the kernel; it is released automatically on process exit.
 func acquireLock() (*os.File, error) {
-	// Ensure tmp directory exists
 	if err := ensureTmpDir(); err != nil {
 		return nil, err
 	}
 
-	// Check if lock file exists
-	if _, err := os.Stat(lockFilePath); err == nil {
-		// Lock file exists - check if it's stale (process dead)
-		data, readErr := os.ReadFile(lockFilePath)
-		if readErr == nil && len(data) > 0 {
-			var storedPID int
-			if _, err := fmt.Sscanf(string(data), "%d", &storedPID); err == nil {
-				if !isProcessAlive(storedPID) {
-					// Process dead, remove stale lock
-					os.Remove(lockFilePath)
-				} else {
-					return nil, fmt.Errorf("another instance is already running")
-				}
-			}
-		}
-		// If we can't read PID, assume stale and remove
-		os.Remove(lockFilePath)
-	}
-
-	// Create lock file
-	lockFile, err := os.OpenFile(lockFilePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	lockFile, err := os.OpenFile(lockFilePath, os.O_CREATE|os.O_RDWR, 0644)
 	if err != nil {
-		return nil, fmt.Errorf("failed to acquire lock: %w", err)
+		return nil, fmt.Errorf("failed to open lock file: %w", err)
 	}
 
-	// Write current PID to lock file
-	pid := os.Getpid()
-	if _, err := lockFile.WriteString(fmt.Sprintf("%d", pid)); err != nil {
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		lockFile.Close()
-		os.Remove(lockFilePath)
-		return nil, fmt.Errorf("failed to write PID to lock file: %w", err)
+		return nil, fmt.Errorf("another instance is already running")
 	}
 
 	return lockFile, nil
@@ -140,14 +127,15 @@ func acquireLock() (*os.File, error) {
 
 func releaseLock(lockFile *os.File) {
 	if lockFile != nil {
+		syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
 		lockFile.Close()
-		os.Remove(lockFilePath)
 	}
 }
 
 func Run() {
 	prodMode := flag.Bool("prod", false, "Run in production mode (silent console output, send telegram summary)")
 	limitPtr := flag.Int("limit", 0, "Maximum number of wallets to check (overrides WALLET_CHECK_LIMIT env var)")
+	rpcTimeout := flag.Duration("rpc-timeout", 30*time.Second, "Timeout for each blockchain RPC request (e.g. 30s, 1m)")
 	flag.Parse()
 
 	logger = Logger{logger: log.New(os.Stdout, "", log.LstdFlags), silent: *prodMode}
@@ -185,12 +173,23 @@ func Run() {
 	if dsn == "" {
 		logger.Fatal("DATABASE_URL environment variable not set")
 	}
-	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{
+		// Silent: app logs errors itself; GORM SQL logging leaks mnemonics and floods logs.
+		Logger: gormlogger.Default.LogMode(gormlogger.Silent),
+	})
 	if err != nil {
 		logger.Fatalf("Failed to connect to database: %v", err)
 	}
-	if err := db.AutoMigrate(&entity.WalletBalance{}).Error; err != nil {
-		logger.Printf("AutoMigrate warning: %v", err)
+	if sqlDB, err := db.DB(); err == nil {
+		// Minimal DB usage: one short-lived connection, no pool pile-up on PostgreSQL.
+		sqlDB.SetMaxOpenConns(1)
+		sqlDB.SetMaxIdleConns(1)
+		sqlDB.SetConnMaxLifetime(5 * time.Minute)
+		sqlDB.SetConnMaxIdleTime(time.Minute)
+		defer sqlDB.Close()
+	}
+	if err := db.AutoMigrate(&entity.WalletBalance{}); err != nil {
+		logger.Errorf("AutoMigrate warning: %v", err)
 	}
 
 	botToken := os.Getenv("TELEGRAM_APP_BOT_TOKEN")
@@ -240,11 +239,21 @@ func Run() {
 		}
 	}
 
+	// One reusable HTTP client + RPC connection per chain; every request gets a timeout.
+	for i := range blockchains {
+		rpcClient, err := rpc.DialHTTPWithClient(blockchains[i].RpcURL, &http.Client{Timeout: *rpcTimeout})
+		if err != nil {
+			logger.Fatalf("Failed to connect to %s RPC %s: %v", blockchains[i].Name, blockchains[i].RpcURL, err)
+		}
+		blockchains[i].client = ethclient.NewClient(rpcClient)
+		defer blockchains[i].client.Close()
+	}
+
 	logger.Println("Starting wallet balance check...")
 
 	stats := &RowCountStats{}
 
-	limit := 500
+	limit := defaultLimit
 	if *limitPtr > 0 {
 		limit = *limitPtr
 	} else if limitStr := os.Getenv("WALLET_CHECK_LIMIT"); limitStr != "" {
@@ -253,16 +262,38 @@ func Run() {
 		}
 	}
 
+	// Deterministic rotation: least-recently-checked first, never-checked first, so every wallet gets processed.
 	var wallets []entity.WalletBalance
-	if err := db.Where("is_notified = ?", false).Limit(limit).Find(&wallets).Error; err != nil {
+	if err := db.Select("id", "lucky_six_id", "mnemonic", "address", "balance", "is_notified").
+		Where("is_notified = ?", false).
+		Order("balance_updated_at ASC NULLS FIRST").
+		Order("id ASC").
+		Limit(limit).
+		Find(&wallets).Error; err != nil {
 		logger.Fatalf("Failed to fetch wallets: %v", err)
 	}
 
 	stats.TotalWallets = len(wallets)
 	logger.Printf("Found %d wallets to check.", len(wallets))
 
+	// Read-only processing in memory; no DB access inside the loop.
+	updates := make([]walletUpdateRow, 0, len(wallets))
+	derivedPending := 0
 	for i := range wallets {
-		processWallet(db, bot, chatID, topicID, stats, &wallets[i])
+		row, derived := processWallet(bot, chatID, topicID, *rpcTimeout, stats, &wallets[i])
+		if derived {
+			derivedPending++
+		}
+		updates = append(updates, row)
+	}
+
+	// Single bulk write for the whole batch.
+	if err := bulkWriteUpdates(db, updates); err != nil {
+		logger.Errorf("Failed to write %d wallet updates: %v", len(updates), err)
+		stats.Errors++
+	} else {
+		stats.BalanceUpdated = len(updates)
+		stats.AddressDerived = derivedPending
 	}
 
 	logger.Println("Wallet balance check finished.")
@@ -286,53 +317,53 @@ func sendTelegramMessage(bot *tgbotapi.BotAPI, chatID int64, topicID int64, text
 }
 
 func sendSummaryNotification(bot *tgbotapi.BotAPI, chatID int64, topicID int64, stats *RowCountStats) {
-	messageText := fmt.Sprintf("✅ lucky-eth: %d wallets processed", stats.TotalWallets)
+	messageText := fmt.Sprintf(
+		"✅ lucky-eth: %d wallets processed\naddresses derived: %d\nbalances updated: %d\nnotifications sent: %d\nerrors: %d",
+		stats.TotalWallets, stats.AddressDerived, stats.BalanceUpdated, stats.Notifications, stats.Errors,
+	)
 	sendTelegramMessage(bot, chatID, topicID, messageText)
 }
 
-func processWallet(db *gorm.DB, bot *tgbotapi.BotAPI, chatID int64, topicID int64, stats *RowCountStats, wallet *entity.WalletBalance) {
+// processWallet does everything in memory (derive address, check balances, send telegram); no DB access.
+// Returns the staged update row and whether an address was derived.
+func processWallet(bot *tgbotapi.BotAPI, chatID int64, topicID int64, timeout time.Duration, stats *RowCountStats, wallet *entity.WalletBalance) (walletUpdateRow, bool) {
+	derived := false
 	if wallet.Address == "" {
 		address, err := deriveAddress(wallet.Mnemonic)
 		if err != nil {
-			logger.Printf("Failed to derive address for mnemonic ID %d: %v", wallet.ID, err)
+			logger.Errorf("Failed to derive address for mnemonic ID %d: %v", wallet.ID, err)
 			stats.Errors++
-			return
+			// Still bump balance_updated_at so this wallet rotates to the back instead of blocking every batch.
+			now := time.Now()
+			return walletUpdateRow{ID: wallet.ID, Address: wallet.Address, Balance: wallet.Balance, BalanceUpdatedAt: now, IsNotified: wallet.IsNotified}, false
 		}
 		wallet.Address = address
-		if err := db.Save(wallet).Error; err != nil {
-			logger.Printf("Failed to save address for wallet %d: %v", wallet.ID, err)
-			stats.Errors++
-			return
-		}
-		stats.AddressDerived++
+		derived = true
 		logger.Printf("Derived address %s for wallet ID %d", wallet.Address, wallet.ID)
 	}
 
 	now := time.Now()
 	wallet.BalanceUpdatedAt = &now
-	if err := db.Save(wallet).Error; err != nil {
-		logger.Printf("Failed to update balance timestamp for wallet %d: %v", wallet.ID, err)
-		stats.Errors++
-	} else {
-		stats.BalanceUpdated++
-	}
 
-	for _, chain := range blockchains {
-		balance, err := checkBalance(chain.RpcURL, wallet.Address)
+	for i := range blockchains {
+		chain := &blockchains[i]
+		balance, err := checkBalance(chain, wallet.Address, timeout)
 		if err != nil {
-			logger.Printf("Error checking balance on %s for %s: %v", chain.Name, wallet.Address, err)
+			logger.Errorf("Error checking balance on %s for %s: %v", chain.Name, wallet.Address, err)
+			stats.Errors++
 			continue
 		}
 
-		if balance.Cmp(big.NewInt(0)) > 0 {
+		if balance.Sign() > 0 {
 			logger.Printf("FOUND BALANCE on %s for address %s: %s", chain.Name, wallet.Address, balance.String())
 
 			debankURL := fmt.Sprintf("https://debank.com/profile/%s", wallet.Address)
 			messageText := fmt.Sprintf("💰 Found a wallet with a balance!\n\nChain: %s\nAddress: %s\n\nView on DeBank:\n%s", chain.Name, wallet.Address, debankURL)
 
 			if err := sendTelegramMessage(bot, chatID, topicID, messageText); err != nil {
-				logger.Printf("Failed to send Telegram notification for wallet %s: %v", wallet.Address, err)
-				return
+				logger.Errorf("Failed to send Telegram notification for wallet %s: %v", wallet.Address, err)
+				stats.Errors++
+				return makeUpdateRow(wallet, now), derived
 			}
 
 			stats.Notifications++
@@ -340,14 +371,59 @@ func processWallet(db *gorm.DB, bot *tgbotapi.BotAPI, chatID int64, topicID int6
 
 			wallet.Balance = balance.String()
 			wallet.IsNotified = true
-			if err := db.Save(wallet).Error; err != nil {
-				logger.Printf("Failed to update wallet %d after sending notification: %v", wallet.ID, err)
-			}
 
-			return
+			return makeUpdateRow(wallet, now), derived
 		}
 		logger.Printf("Zero balance on %s for %s", chain.Name, wallet.Address)
 	}
+
+	return makeUpdateRow(wallet, now), derived
+}
+
+func makeUpdateRow(wallet *entity.WalletBalance, now time.Time) walletUpdateRow {
+	return walletUpdateRow{
+		ID:               wallet.ID,
+		Address:          wallet.Address,
+		Balance:          wallet.Balance,
+		BalanceUpdatedAt: now,
+		IsNotified:       wallet.IsNotified,
+	}
+}
+
+// bulkWriteUpdates bulk-inserts all staged rows into a temp table, then applies one bulk UPDATE. One transaction per run.
+func bulkWriteUpdates(db *gorm.DB, rows []walletUpdateRow) error {
+	if len(rows) == 0 {
+		return nil
+	}
+
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec(`CREATE TEMP TABLE ` + updateStagingTable + ` (
+			id bigint NOT NULL,
+			address text NOT NULL,
+			balance text NOT NULL,
+			balance_updated_at timestamptz NOT NULL,
+			is_notified boolean NOT NULL
+		) ON COMMIT DROP`).Error; err != nil {
+			return fmt.Errorf("create staging table: %w", err)
+		}
+
+		if err := tx.Table(updateStagingTable).CreateInBatches(rows, updateChunkSize).Error; err != nil {
+			return fmt.Errorf("bulk insert staged updates: %w", err)
+		}
+
+		if err := tx.Exec(`UPDATE wallet_balances AS w
+			SET address = v.address,
+				balance = v.balance,
+				balance_updated_at = v.balance_updated_at,
+				is_notified = v.is_notified,
+				updated_at = NOW()
+			FROM ` + updateStagingTable + ` AS v
+			WHERE w.id = v.id AND w.deleted_at IS NULL`).Error; err != nil {
+			return fmt.Errorf("bulk update wallets: %w", err)
+		}
+
+		return nil
+	})
 }
 
 func deriveAddress(mnemonic string) (string, error) {
@@ -365,15 +441,11 @@ func deriveAddress(mnemonic string) (string, error) {
 	return account.Address.Hex(), nil
 }
 
-func checkBalance(rpcURL string, address string) (*big.Int, error) {
-	client, err := ethclient.Dial(rpcURL)
-	if err != nil {
-		return nil, fmt.Errorf("failed to connect to client %s: %w", rpcURL, err)
-	}
-	defer client.Close()
+func checkBalance(chain *Blockchain, address string, timeout time.Duration) (*big.Int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
 
-	account := common.HexToAddress(address)
-	balance, err := client.BalanceAt(context.Background(), account, nil)
+	balance, err := chain.client.BalanceAt(ctx, common.HexToAddress(address), nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get balance: %w", err)
 	}

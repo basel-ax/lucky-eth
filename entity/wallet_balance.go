@@ -15,6 +15,6 @@ type WalletBalance struct {
 	Address          string     `gorm:"column:address"`
 	Balance          string     `gorm:"column:balance"`        // Stored as string to handle large numbers
 	CosmosBalance    string     `gorm:"column:cosmos_balance"` // Stored as string to handle large numbers
-	BalanceUpdatedAt *time.Time `gorm:"column:balance_updated_at"`
-	IsNotified       bool       `gorm:"column:is_notified;default:false"`
+	BalanceUpdatedAt *time.Time `gorm:"column:balance_updated_at;index"`
+	IsNotified       bool       `gorm:"column:is_notified;default:false;index"`
 }
